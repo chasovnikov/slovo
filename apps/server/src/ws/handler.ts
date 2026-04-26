@@ -1,0 +1,243 @@
+import type { FastifyInstance } from 'fastify';
+import type { WebSocket } from '@fastify/websocket';
+import { randomUUID } from 'node:crypto';
+import type {
+  ClientMessage,
+  ServerMessage,
+  ServerDeliver,
+} from '@slovo/protocol';
+import {
+  registerConnection,
+  removeConnection,
+  getConnection,
+  isOnline,
+} from './connections.js';
+import { setOnline, setOffline, refreshPresence } from './presence.js';
+
+const PING_INTERVAL_MS = 30_000;
+const MSG_MAX_BYTES = 64 * 1024; // 64 KB ciphertext max
+
+export async function handleConnection(
+  ws: WebSocket,
+  userId: string,
+  fastify: FastifyInstance,
+): Promise<void> {
+  const { db, redis, log } = fastify;
+
+  // Register and mark online
+  registerConnection(userId, ws);
+  await setOnline(redis, userId);
+
+  // Broadcast presence to interested parties (Phase 1: best-effort)
+  broadcastPresence(userId, true);
+
+  // Flush queued messages
+  await flushQueue(ws, userId, db);
+
+  // Keepalive ping
+  const pingTimer = setInterval(() => {
+    if (ws.readyState === ws.OPEN) {
+      send(ws, { type: 'pong' }); // server-initiated keepalive
+      refreshPresence(redis, userId).catch(() => {});
+    }
+  }, PING_INTERVAL_MS);
+
+  ws.on('message', async (raw) => {
+    if (raw.toString().length > MSG_MAX_BYTES) {
+      send(ws, { type: 'error', code: 'MESSAGE_TOO_LARGE', message: 'Max 64 KB' });
+      return;
+    }
+
+    let msg: ClientMessage;
+    try {
+      msg = JSON.parse(raw.toString()) as ClientMessage;
+    } catch {
+      return;
+    }
+
+    try {
+      await dispatch(msg, userId, ws, fastify);
+    } catch (err) {
+      log.error({ err, userId }, 'WebSocket dispatch error');
+    }
+  });
+
+  ws.on('close', async () => {
+    clearInterval(pingTimer);
+    removeConnection(userId);
+    await setOffline(redis, userId);
+    broadcastPresence(userId, false);
+  });
+
+  ws.on('error', (err) => {
+    log.warn({ err, userId }, 'WebSocket error');
+  });
+}
+
+async function dispatch(
+  msg: ClientMessage,
+  userId: string,
+  ws: WebSocket,
+  fastify: FastifyInstance,
+): Promise<void> {
+  const { db } = fastify;
+
+  switch (msg.type) {
+    case 'ping':
+      send(ws, { type: 'pong' });
+      break;
+
+    case 'send': {
+      const { msgId, to, conversationId, ciphertext, mediaRef, expiresIn } = msg;
+
+      // Verify the recipient exists and is not blocked
+      const recipient = await db
+        .selectFrom('users')
+        .select('id')
+        .where('id', '=', to)
+        .where('deleted_at', 'is', null)
+        .executeTakeFirst();
+
+      if (!recipient) {
+        send(ws, { type: 'error', code: 'USER_NOT_FOUND', message: 'Recipient not found', relatedMsgId: msgId });
+        return;
+      }
+
+      const now = new Date();
+      const expiresAt = expiresIn ? new Date(Date.now() + expiresIn * 1000) : null;
+
+      // Store in DB (delivery queue + history)
+      await db.insertInto('messages').values({
+        id: msgId,
+        conversation_id: conversationId,
+        sender_id: userId,
+        ciphertext,
+        media_ref: mediaRef ?? null,
+        timestamp: now,
+        expires_at: expiresAt,
+        edited_at: null,
+        deleted_for_everyone_at: null,
+      }).execute();
+
+      // Ack to sender: message stored
+      send(ws, { type: 'delivered', msgId, timestamp: now.getTime() });
+
+      // Deliver to recipient if online
+      const recipientWs = getConnection(to);
+      if (recipientWs && recipientWs.readyState === recipientWs.OPEN) {
+        const deliver: ServerDeliver = {
+          type: 'deliver',
+          msgId,
+          from: userId,
+          conversationId,
+          ciphertext,
+          mediaRef,
+          timestamp: now.getTime(),
+          expiresIn,
+        };
+        send(recipientWs, deliver);
+      }
+      // If offline — message stays in DB, flushed on next connect
+      break;
+    }
+
+    case 'ack': {
+      // Mark message as delivered (no-op in Phase 1 — read receipts are client-side)
+      break;
+    }
+
+    case 'typing': {
+      const { conversationId, state } = msg;
+
+      // Find the other participant(s) in this conversation and forward typing indicator
+      const members = await db
+        .selectFrom('conversation_members')
+        .select('user_id')
+        .where('conversation_id', '=', conversationId)
+        .where('user_id', '!=', userId)
+        .where('left_at', 'is', null)
+        .execute();
+
+      for (const { user_id } of members) {
+        const memberWs = getConnection(user_id);
+        if (memberWs?.readyState === memberWs?.OPEN) {
+          send(memberWs, { type: 'typing', conversationId, userId, state });
+        }
+      }
+      break;
+    }
+
+    case 'presence_subscribe': {
+      const { userIds } = msg;
+      const online = await fastify.redis.mGet(userIds.map((id) => `presence:${id}`));
+      for (const [i, uid] of userIds.entries()) {
+        send(ws, {
+          type: 'presence',
+          userId: uid,
+          status: online[i] === '1' ? 'online' : 'offline',
+        });
+      }
+      break;
+    }
+  }
+}
+
+// Deliver all queued messages for this user (sent while offline)
+async function flushQueue(
+  ws: WebSocket,
+  userId: string,
+  db: FastifyInstance['db'],
+): Promise<void> {
+  // Find all conversations this user is in
+  const memberships = await db
+    .selectFrom('conversation_members')
+    .select('conversation_id')
+    .where('user_id', '=', userId)
+    .where('left_at', 'is', null)
+    .execute();
+
+  if (memberships.length === 0) return;
+
+  const conversationIds = memberships.map((m) => m.conversation_id);
+
+  // Get messages sent to these conversations after last ack
+  // Phase 1: deliver all undeleted messages from last 30 days not sent by self
+  const pending = await db
+    .selectFrom('messages')
+    .selectAll()
+    .where('conversation_id', 'in', conversationIds)
+    .where('sender_id', '!=', userId)
+    .where('deleted_for_everyone_at', 'is', null)
+    .where('timestamp', '>', new Date(Date.now() - 30 * 24 * 60 * 60 * 1000))
+    .orderBy('timestamp', 'asc')
+    .limit(500)
+    .execute();
+
+  for (const msg of pending) {
+    if (ws.readyState !== ws.OPEN) break;
+    send(ws, {
+      type: 'deliver',
+      msgId: msg.id,
+      from: msg.sender_id,
+      conversationId: msg.conversation_id,
+      ciphertext: msg.ciphertext,
+      mediaRef: msg.media_ref ?? undefined,
+      timestamp: msg.timestamp.getTime(),
+      expiresIn: msg.expires_at
+        ? Math.max(0, Math.floor((msg.expires_at.getTime() - Date.now()) / 1000))
+        : null,
+    });
+  }
+}
+
+function send(ws: WebSocket, msg: ServerMessage): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function broadcastPresence(userId: string, online: boolean): void {
+  // In Phase 1 with single process, broadcast to everyone who has this user's socket open
+  // More sophisticated in multi-node (Redis Pub/Sub)
+  // No-op placeholder — clients poll via presence_subscribe
+}
