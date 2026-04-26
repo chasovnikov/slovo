@@ -15,8 +15,18 @@ import {
   type DeviceKeys,
   type EncryptedEnvelope,
 } from '../services/signal';
+import {
+  loadOrGenerateSenderKey,
+  persistSenderKey,
+  loadSenderKey,
+  encryptGroupMessage,
+  decryptGroupMessage,
+  serialiseSKD,
+  deserialiseSKD,
+} from '../services/senderKey';
 import { toBase64, fromBase64 } from '@slovo/crypto';
 import type { SignalPreKeyBundle } from '@slovo/protocol';
+import { wsManager } from '../services/ws';
 
 // ─── Store interface ──────────────────────────────────────────────────────────
 
@@ -24,27 +34,28 @@ interface SignalState {
   deviceKeys: DeviceKeys | null;
   keysRegistered: boolean;
 
-  /** Load keys from SecureStore; generate new ones if first launch. */
   loadOrGenerate(): Promise<void>;
-
-  /** Upload prekey bundle to server if not done yet. */
   registerIfNeeded(): Promise<void>;
 
-  /**
-   * Encrypt a plaintext message for a recipient.
-   * Establishes session via X3DH if one doesn't exist yet.
-   * Returns a JSON-serialised EncryptedEnvelope (stored as ciphertext column).
-   */
+  /** Encrypt for a direct-chat recipient (X3DH + symmetric ratchet). */
   encrypt(recipientId: string, plaintext: string): Promise<string>;
-
-  /**
-   * Decrypt a received envelope.
-   * If the envelope contains a prekey header, establishes a new inbound session.
-   * Returns the decrypted plaintext.
-   */
   decrypt(senderId: string, envelopeJson: string, senderIdentityDHPub?: string): Promise<string>;
 
-  /** Returns a 60-digit safety number string for displaying to the user. */
+  /** Encrypt with Sender Key for a group message. Returns envelope JSON + senderKeyIndex. */
+  encryptGroup(groupId: string, myUserId: string, plaintext: string): Promise<{ envelopeJson: string; senderKeyIndex: number }>;
+
+  /** Decrypt a group message using the sender's stored Sender Key. */
+  decryptGroup(groupId: string, senderId: string, envelopeJson: string): Promise<string>;
+
+  /**
+   * Send Sender Key Distribution to every group member.
+   * Call after group creation or when a new member is added.
+   */
+  distributeSenderKey(groupId: string, myUserId: string, memberIds: string[]): Promise<void>;
+
+  /** Store a received Sender Key Distribution (decrypted via Signal session). */
+  receiveSKD(groupId: string, fromUserId: string, encryptedSkd: string): Promise<void>;
+
   safetyNumbers(peerId: string): Promise<string>;
 }
 
@@ -169,6 +180,45 @@ export const useSignalStore = create<SignalState>((set, get) => ({
     const { plaintext, updatedSession } = await decryptMessage(envelope, session);
     await saveSession(senderId, updatedSession);
     return plaintext;
+  },
+
+  async encryptGroup(groupId, myUserId, plaintext) {
+    const state = await loadOrGenerateSenderKey(groupId, myUserId);
+    const { envelope, newState } = await encryptGroupMessage(state, plaintext);
+    await persistSenderKey(groupId, myUserId, newState);
+    return { envelopeJson: JSON.stringify(envelope), senderKeyIndex: envelope.senderKeyIndex };
+  },
+
+  async decryptGroup(groupId, senderId, envelopeJson) {
+    const state = await loadSenderKey(groupId, senderId);
+    if (!state) throw new Error(`No sender key for ${senderId} in group ${groupId}`);
+    const envelope = JSON.parse(envelopeJson) as import('../services/senderKey').GroupEnvelope;
+    const { plaintext, newState } = await decryptGroupMessage(state, envelope);
+    await persistSenderKey(groupId, senderId, newState);
+    return plaintext;
+  },
+
+  async distributeSenderKey(groupId, myUserId, memberIds) {
+    const state = await loadOrGenerateSenderKey(groupId, myUserId);
+    const skdJson = serialiseSKD(state);
+    for (const memberId of memberIds) {
+      try {
+        const ciphertext = await get().encrypt(memberId, skdJson);
+        wsManager.send({ type: 'skd', conversationId: groupId, to: memberId, ciphertext });
+      } catch {
+        // Best-effort — member may be offline or have no session yet
+      }
+    }
+  },
+
+  async receiveSKD(groupId, fromUserId, encryptedSkd) {
+    try {
+      const skdJson = await get().decrypt(fromUserId, encryptedSkd);
+      const state = deserialiseSKD(skdJson);
+      await persistSenderKey(groupId, fromUserId, state);
+    } catch {
+      // Ignore malformed or undecodable SKD
+    }
   },
 
   async safetyNumbers(peerId) {

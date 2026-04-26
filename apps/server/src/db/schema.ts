@@ -15,6 +15,7 @@ export interface Database {
   messages: MessagesTable;
   reactions: ReactionsTable;
   blocked_users: BlockedUsersTable;
+  device_tokens: DeviceTokensTable;
 }
 
 export interface UsersTable {
@@ -125,4 +126,11 @@ export interface BlockedUsersTable {
   blocker_id: string;
   blocked_id: string;
   created_at: Date;
+}
+
+export interface DeviceTokensTable {
+  user_id: string;
+  token: string;
+  platform: 'ios' | 'android' | 'web';
+  updated_at: Date;
 }

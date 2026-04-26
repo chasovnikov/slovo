@@ -108,6 +108,28 @@ async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
       UPDATE schema_version SET version = 2;
     `);
   }
+
+  if (current < 3) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS sender_keys (
+        group_id    TEXT NOT NULL,
+        user_id     TEXT NOT NULL,
+        chain_key   TEXT NOT NULL,
+        chain_index INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (group_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id     TEXT NOT NULL,
+        user_id      TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        avatar_url   TEXT,
+        PRIMARY KEY (group_id, user_id)
+      );
+
+      UPDATE schema_version SET version = 3;
+    `);
+  }
 }
 
 // ─── Conversation helpers ─────────────────────────────────────────────────────
@@ -238,6 +260,68 @@ export async function updateConversationTimer(
     'UPDATE conversations SET disappearing_timer = ? WHERE id = ?',
     [disappearingTimer, id],
   );
+}
+
+// ─── Sender key helpers ───────────────────────────────────────────────────────
+
+export interface SenderKeyRow {
+  groupId: string;
+  userId: string;
+  chainKey: string;   // base64
+  chainIndex: number;
+}
+
+export async function getSenderKey(groupId: string, userId: string): Promise<SenderKeyRow | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ chain_key: string; chain_index: number }>(
+    'SELECT chain_key, chain_index FROM sender_keys WHERE group_id = ? AND user_id = ?',
+    [groupId, userId],
+  );
+  if (!row) return null;
+  return { groupId, userId, chainKey: row.chain_key, chainIndex: row.chain_index };
+}
+
+export async function saveSenderKey(key: SenderKeyRow): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT INTO sender_keys (group_id, user_id, chain_key, chain_index)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (group_id, user_id) DO UPDATE SET chain_key = excluded.chain_key, chain_index = excluded.chain_index`,
+    [key.groupId, key.userId, key.chainKey, key.chainIndex],
+  );
+}
+
+export async function deleteSenderKey(groupId: string, userId: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM sender_keys WHERE group_id = ? AND user_id = ?', [groupId, userId]);
+}
+
+// ─── Group member cache ───────────────────────────────────────────────────────
+
+export interface GroupMember {
+  userId: string;
+  displayName: string;
+  avatarUrl: string | null;
+}
+
+export async function saveGroupMembers(groupId: string, members: GroupMember[]): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM group_members WHERE group_id = ?', [groupId]);
+  for (const m of members) {
+    await db.runAsync(
+      'INSERT OR REPLACE INTO group_members (group_id, user_id, display_name, avatar_url) VALUES (?, ?, ?, ?)',
+      [groupId, m.userId, m.displayName, m.avatarUrl],
+    );
+  }
+}
+
+export async function getGroupMembers(groupId: string): Promise<GroupMember[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ user_id: string; display_name: string; avatar_url: string | null }>(
+    'SELECT user_id, display_name, avatar_url FROM group_members WHERE group_id = ?',
+    [groupId],
+  );
+  return rows.map((r) => ({ userId: r.user_id, displayName: r.display_name, avatarUrl: r.avatar_url }));
 }
 
 function rowToMessage(r: Record<string, unknown>): LocalMessage {

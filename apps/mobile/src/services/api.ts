@@ -183,6 +183,16 @@ export const users = {
 
 // ─── Conversation endpoints ───────────────────────────────────────────────────
 
+export interface ConversationDetails {
+  id: string;
+  type: 'direct' | 'group';
+  name: string | null;
+  avatarUrl: string | null;
+  createdBy: string;
+  disappearingTimer: number | null;
+  members: Array<{ id: string; displayName: string; username: string; avatarUrl: string | null }>;
+}
+
 export const conversations = {
   getOrCreate: (userId: string) =>
     apiFetch<{ conversationId: string }>('/conversations/direct', {
@@ -190,10 +200,51 @@ export const conversations = {
       body: JSON.stringify({ userId }),
     }),
 
+  createGroup: (name: string, memberIds: string[]) =>
+    apiFetch<{ conversationId: string; name: string; memberIds: string[] }>('/conversations/group', {
+      method: 'POST',
+      body: JSON.stringify({ name, memberIds }),
+    }),
+
+  get: (id: string) => apiFetch<ConversationDetails>(`/conversations/${id}`),
+
+  updateInfo: (id: string, name: string) =>
+    apiFetch<{ ok: boolean }>(`/conversations/${id}/info`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+
+  addMember: (id: string, userId: string) =>
+    apiFetch<{ ok: boolean }>(`/conversations/${id}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    }),
+
+  removeMember: (id: string, userId: string) =>
+    apiFetch<{ ok: boolean }>(`/conversations/${id}/members/${userId}`, {
+      method: 'DELETE',
+    }),
+
   setTimer: (conversationId: string, seconds: number | null) =>
     apiFetch<{ ok: boolean }>(`/conversations/${conversationId}/timer`, {
       method: 'PATCH',
       body: JSON.stringify({ seconds }),
+    }),
+};
+
+// ─── Notification endpoints ───────────────────────────────────────────────────
+
+export const notifications = {
+  registerToken: (token: string, platform: 'ios' | 'android' | 'web') =>
+    apiFetch<{ ok: boolean }>('/notifications/token', {
+      method: 'POST',
+      body: JSON.stringify({ token, platform }),
+    }),
+
+  unregisterToken: (token: string) =>
+    apiFetch<{ ok: boolean }>('/notifications/token', {
+      method: 'DELETE',
+      body: JSON.stringify({ token }),
     }),
 };
 

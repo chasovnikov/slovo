@@ -13,11 +13,13 @@ import { Typography, MessageBarHeight, Colors } from '@slovo/ui';
 import { useTheme } from '../../theme';
 import { useAuthStore } from '../../store/auth';
 import { useSignalStore } from '../../store/signal';
+import { useCallStore } from '../../store/call';
 import { wsManager } from '../../services/ws';
 import { conversations as convsApi } from '../../services/api';
 import {
   getMessages, insertMessage, updateMessagePlaintext, updateMessageStatus,
   deleteMessageLocally, upsertConversation, updateConversationTimer,
+  getGroupMembers,
   type LocalMessage,
 } from '../../services/db';
 import { pickImage, pickVideo, pickDocument, uploadMedia, type MediaAttachment } from '../../services/media';
@@ -38,13 +40,24 @@ const TIMER_OPTIONS: Array<{ label: string; value: number | null }> = [
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export default function ChatScreen() {
-  const { id: peerId, name: peerName } = useLocalSearchParams<{ id: string; name: string }>();
+  /**
+   * Params:
+   *  id        — for direct: peerId (userId); for group: conversationId
+   *  name      — display name (peer name or group name)
+   *  type      — 'group' | 'direct' (default direct)
+   */
+  const { id, name: paramName, type: paramType } = useLocalSearchParams<{ id: string; name: string; type?: string }>();
+  const isGroup = paramType === 'group';
+  const peerId = isGroup ? undefined : id;       // userId of the other person (direct only)
+  const groupId = isGroup ? id : undefined;      // conversationId (group only)
+
   const router = useRouter();
   const { colors, scheme } = useTheme();
   const { user } = useAuthStore();
-  const { encrypt, decrypt } = useSignalStore();
+  const { encrypt, decrypt, encryptGroup, decryptGroup, receiveSKD } = useSignalStore();
+  const { startCall, status: callStatus } = useCallStore();
 
-  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversationId, setConversationId] = useState<string | null>(isGroup ? (groupId ?? null) : null);
   const [messages, setMessages] = useState<LocalMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<LocalMessage | null>(null);
@@ -55,51 +68,78 @@ export default function ChatScreen() {
   const [menuMsg, setMenuMsg] = useState<LocalMessage | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  // Map memberId → displayName for group sender labels
+  const [memberNames, setMemberNames] = useState<Record<string, string>>({});
 
   const typingTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<FlatList<LocalMessage>>(null);
 
   const myId = user?.id ?? '';
 
-  // ─── Init: get/create conversation, load history ───────────────────────────
+  // ─── Init ─────────────────────────────────────────────────────────────────
 
   useEffect(() => {
-    if (!peerId || !myId) return;
+    if (!myId) return;
 
     (async () => {
       setLoading(true);
       try {
-        const { conversationId: cid } = await convsApi.getOrCreate(peerId);
-        if (!cid) return;
-        setConversationId(cid);
+        let convId = conversationId;
 
-        const msgs = await getMessages(cid, 50);
-        setMessages(msgs.reverse());
+        if (!isGroup && peerId) {
+          const { conversationId: cid } = await convsApi.getOrCreate(peerId);
+          if (!cid) return;
+          convId = cid;
+          setConversationId(cid);
+        }
+
+        if (convId) {
+          const msgs = await getMessages(convId, 50);
+          setMessages(msgs.reverse());
+        }
+
+        // Load group member names for sender labels
+        if (isGroup && groupId) {
+          const members = await getGroupMembers(groupId);
+          const names: Record<string, string> = {};
+          for (const m of members) names[m.userId] = m.displayName;
+          setMemberNames(names);
+        }
       } catch {
-        // Offline — try loading from cache
         setMessages([]);
       } finally {
         setLoading(false);
       }
     })();
-  }, [peerId, myId]);
+  }, [peerId, groupId, myId, isGroup]);
 
   // ─── WS event handling ─────────────────────────────────────────────────────
 
   useEffect(() => {
-    if (!conversationId || !peerId) return;
+    if (!conversationId) return;
 
     const off = wsManager.on(async (raw) => {
       const msg = raw as unknown as ServerMessage;
 
+      // ── Sender Key Distribution ──
+      if (msg.type === 'skd' && msg.conversationId === conversationId) {
+        await receiveSKD(msg.conversationId, msg.from, msg.ciphertext);
+        return;
+      }
+
       if (msg.type === 'deliver' && msg.conversationId === conversationId) {
-        // Decrypt and persist
         let plaintext = '[зашифровано]';
         let replyToId: string | null = null;
         let replyPreview: string | null = null;
 
         try {
-          const json = await decrypt(msg.from, msg.ciphertext);
+          let json: string;
+          if (isGroup) {
+            // Group: msg.ciphertext is a GroupEnvelope JSON
+            json = await decryptGroup(conversationId, msg.from, msg.ciphertext);
+          } else {
+            json = await decrypt(msg.from, msg.ciphertext);
+          }
           const payload = JSON.parse(json) as { text: string; replyTo?: { msgId: string; preview: string } };
           plaintext = payload.text;
           if (payload.replyTo) {
@@ -127,8 +167,8 @@ export default function ChatScreen() {
         await insertMessage(localMsg);
         await upsertConversation({
           id: msg.conversationId,
-          type: 'direct',
-          name: peerName ?? null,
+          type: isGroup ? 'group' : 'direct',
+          name: paramName ?? null,
           avatarUrl: null,
           lastMessageText: plaintext.slice(0, 80),
           lastMessageTime: msg.timestamp,
@@ -138,7 +178,6 @@ export default function ChatScreen() {
 
         setMessages((prev) => [...prev, localMsg]);
 
-        // Auto-delete if disappearing timer active
         if (msg.expiresIn) {
           setTimeout(() => {
             void deleteMessageLocally(msg.msgId);
@@ -156,7 +195,7 @@ export default function ChatScreen() {
         );
       }
 
-      if (msg.type === 'edited' && conversationId) {
+      if (msg.type === 'edited' && !isGroup && peerId) {
         let plaintext: string | undefined;
         try {
           const json = await decrypt(peerId, msg.newCiphertext);
@@ -179,37 +218,28 @@ export default function ChatScreen() {
         setMessages((prev) => prev.filter((m) => m.id !== msg.msgId));
       }
 
-      if (msg.type === 'typing' && msg.conversationId === conversationId && msg.userId === peerId) {
-        setPeerTyping(msg.state === 'start');
+      if (msg.type === 'typing' && msg.conversationId === conversationId) {
+        if (!isGroup && msg.userId === peerId) setPeerTyping(msg.state === 'start');
       }
     });
 
     return () => { off(); };
-  }, [conversationId, peerId, decrypt, peerName]);
+  }, [conversationId, peerId, groupId, isGroup, decrypt, decryptGroup, receiveSKD, paramName]);
 
   // ─── Send ──────────────────────────────────────────────────────────────────
 
   const handleSend = useCallback(async () => {
-    const text = (editing ? draft : draft).trim();
-    if (!text || !conversationId || !peerId) return;
+    const text = draft.trim();
+    if (!text || !conversationId) return;
 
-    if (editing) {
-      // Edit existing message
+    if (editing && !isGroup && peerId) {
       const payload = JSON.stringify({ text });
       try {
         const newCiphertext = await encrypt(peerId, payload);
-        wsManager.send({
-          type: 'edit',
-          msgId: editing.id,
-          conversationId,
-          to: peerId,
-          newCiphertext,
-        });
+        wsManager.send({ type: 'edit', msgId: editing.id, conversationId, to: peerId, newCiphertext });
         await updateMessagePlaintext(editing.id, text, Date.now());
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === editing.id ? { ...m, plaintext: text, editedAt: Date.now() } : m,
-          ),
+          prev.map((m) => m.id === editing.id ? { ...m, plaintext: text, editedAt: Date.now() } : m),
         );
       } catch { /* ignore */ }
       setEditing(null);
@@ -223,12 +253,7 @@ export default function ChatScreen() {
 
     const payload = JSON.stringify({
       text,
-      ...(replyTo && {
-        replyTo: {
-          msgId: replyTo.id,
-          preview: (replyTo.plaintext ?? '').slice(0, 100),
-        },
-      }),
+      ...(replyTo && { replyTo: { msgId: replyTo.id, preview: (replyTo.plaintext ?? '').slice(0, 100) } }),
     });
 
     const localMsg: LocalMessage = {
@@ -247,18 +272,27 @@ export default function ChatScreen() {
       replyPreview: replyTo ? (replyTo.plaintext ?? '').slice(0, 100) : null,
     };
 
-    // Optimistic insert
     setMessages((prev) => [...prev, localMsg]);
     setDraft('');
     setReplyTo(null);
 
     try {
-      const ciphertext = await encrypt(peerId, payload);
+      let ciphertext: string;
+      let senderKeyIndex: number | undefined;
+
+      if (isGroup) {
+        const result = await encryptGroup(conversationId, myId, payload);
+        ciphertext = result.envelopeJson;
+        senderKeyIndex = result.senderKeyIndex;
+      } else {
+        ciphertext = await encrypt(peerId!, payload);
+      }
+
       await insertMessage({ ...localMsg, ciphertext });
       await upsertConversation({
         id: conversationId,
-        type: 'direct',
-        name: peerName ?? null,
+        type: isGroup ? 'group' : 'direct',
+        name: paramName ?? null,
         avatarUrl: null,
         lastMessageText: text.slice(0, 80),
         lastMessageTime: timestamp,
@@ -269,13 +303,13 @@ export default function ChatScreen() {
       wsManager.send({
         type: 'send',
         msgId,
-        to: peerId,
+        ...(peerId && { to: peerId }),
         conversationId,
         ciphertext,
         ...(expiresIn != null && { expiresIn }),
+        ...(senderKeyIndex !== undefined && { senderKeyIndex }),
       });
 
-      // Auto-delete self if disappearing
       if (expiresIn) {
         setTimeout(() => {
           void deleteMessageLocally(msgId);
@@ -287,7 +321,7 @@ export default function ChatScreen() {
         prev.map((m) => m.id === msgId ? { ...m, status: 'failed' as const } : m),
       );
     }
-  }, [draft, conversationId, peerId, myId, replyTo, editing, encrypt, disappearingTimer, peerName]);
+  }, [draft, conversationId, peerId, groupId, myId, isGroup, replyTo, editing, encrypt, encryptGroup, disappearingTimer, paramName]);
 
   // ─── Media send ────────────────────────────────────────────────────────────
 
@@ -302,15 +336,13 @@ export default function ChatScreen() {
         },
       );
     } else {
-      // Android: show custom modal or just pick image for simplicity
       pickImage().then((f) => sendMediaFile(f)).catch(() => {});
     }
   }, [conversationId, peerId]);
 
   const sendMediaFile = useCallback(async (file: Awaited<ReturnType<typeof pickImage>>) => {
-    if (!file || !conversationId || !peerId) return;
+    if (!file || !conversationId) return;
     setUploadingMedia(true);
-
     try {
       const attachment = await uploadMedia(file);
       await sendWithAttachment(attachment);
@@ -322,7 +354,7 @@ export default function ChatScreen() {
   }, [conversationId, peerId]);
 
   const sendWithAttachment = useCallback(async (attachment: MediaAttachment) => {
-    if (!conversationId || !peerId) return;
+    if (!conversationId) return;
 
     const msgId = randomUUID();
     const timestamp = Date.now();
@@ -347,20 +379,37 @@ export default function ChatScreen() {
     setMessages((prev) => [...prev, localMsg]);
 
     try {
-      const ciphertext = await encrypt(peerId, payload);
+      let ciphertext: string;
+      let senderKeyIndex: number | undefined;
+
+      if (isGroup) {
+        const result = await encryptGroup(conversationId, myId, payload);
+        ciphertext = result.envelopeJson;
+        senderKeyIndex = result.senderKeyIndex;
+      } else {
+        ciphertext = await encrypt(peerId!, payload);
+      }
+
       await insertMessage({ ...localMsg, ciphertext });
-      wsManager.send({ type: 'send', msgId, to: peerId, conversationId, ciphertext, mediaRef: attachment.ref });
+      wsManager.send({
+        type: 'send',
+        msgId,
+        ...(peerId && { to: peerId }),
+        conversationId,
+        ciphertext,
+        mediaRef: attachment.ref,
+        ...(senderKeyIndex !== undefined && { senderKeyIndex }),
+      });
     } catch {
       setMessages((prev) => prev.map((m) => m.id === msgId ? { ...m, status: 'failed' as const } : m));
     }
-  }, [conversationId, peerId, myId, encrypt]);
+  }, [conversationId, peerId, myId, isGroup, encrypt, encryptGroup]);
 
   // ─── Typing indicator ──────────────────────────────────────────────────────
 
   const handleDraftChange = useCallback((text: string) => {
     setDraft(text);
     if (!conversationId) return;
-
     wsManager.send({ type: 'typing', conversationId, state: 'start' });
     if (typingTimeout.current) clearTimeout(typingTimeout.current);
     typingTimeout.current = setTimeout(() => {
@@ -371,11 +420,7 @@ export default function ChatScreen() {
   // ─── Long-press actions ────────────────────────────────────────────────────
 
   function openMenu(msg: LocalMessage) { setMenuMsg(msg); }
-
-  function handleReply() {
-    setReplyTo(menuMsg);
-    setMenuMsg(null);
-  }
+  function handleReply() { setReplyTo(menuMsg); setMenuMsg(null); }
 
   function handleEdit() {
     if (!menuMsg) return;
@@ -388,7 +433,6 @@ export default function ChatScreen() {
     if (!menuMsg || !conversationId || !peerId) return;
     const msg = menuMsg;
     setMenuMsg(null);
-
     Alert.alert('Удалить сообщение', 'Удалить у всех?', [
       { text: 'Отмена', style: 'cancel' },
       {
@@ -419,18 +463,20 @@ export default function ChatScreen() {
     <MessageRow
       msg={item}
       isMine={item.senderId === myId}
+      senderName={isGroup && item.senderId !== myId ? (memberNames[item.senderId] ?? item.senderId.slice(0, 8)) : undefined}
       colors={colors}
       onLongPress={() => openMenu(item)}
     />
-  ), [myId, colors]);
+  ), [myId, colors, isGroup, memberNames]);
 
   const headerTitle = useMemo(() => {
+    const base = paramName ?? (isGroup ? 'Группа' : 'Чат');
     if (disappearingTimer) {
       const opt = TIMER_OPTIONS.find((o) => o.value === disappearingTimer);
-      return `${peerName ?? 'Чат'} · ⏱ ${opt?.label ?? ''}`;
+      return `${base} · ⏱ ${opt?.label ?? ''}`;
     }
-    return peerName ?? 'Чат';
-  }, [peerName, disappearingTimer]);
+    return base;
+  }, [paramName, disappearingTimer, isGroup]);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
@@ -441,16 +487,44 @@ export default function ChatScreen() {
         </Pressable>
         <Pressable style={styles.headerCenter} onPress={() => setShowTimerModal(true)}>
           <Text variant="label" color={colors.text} numberOfLines={1}>{headerTitle}</Text>
-          {peerTyping && (
+          {peerTyping && !isGroup && (
             <Text variant="caption" color={colors.textSecondary}>печатает…</Text>
           )}
+          {isGroup && conversationId && (
+            <Text variant="caption" color={colors.textSecondary}>
+              {Object.keys(memberNames).length} участников
+            </Text>
+          )}
         </Pressable>
-        <Pressable
-          style={styles.safeNumBtn}
-          onPress={() => router.push({ pathname: '/(app)/safety-numbers', params: { peerId, peerName } })}
-        >
-          <Text variant="caption" color={colors.textSecondary}>🔒</Text>
-        </Pressable>
+        {isGroup && conversationId ? (
+          <Pressable
+            style={styles.actionBtn}
+            onPress={() => router.push({ pathname: '/(app)/group-info', params: { groupId: conversationId, name: paramName } })}
+          >
+            <Text variant="caption" color={colors.textSecondary}>ℹ</Text>
+          </Pressable>
+        ) : (
+          <View style={styles.headerRight}>
+            <Pressable
+              style={styles.actionBtn}
+              disabled={callStatus !== 'idle'}
+              onPress={() => {
+                if (peerId && conversationId && paramName) {
+                  void startCall(peerId, paramName, conversationId);
+                  router.push('/(app)/call');
+                }
+              }}
+            >
+              <Text variant="caption" color={callStatus === 'idle' ? colors.accent : colors.textSecondary}>📞</Text>
+            </Pressable>
+            <Pressable
+              style={styles.actionBtn}
+              onPress={() => router.push({ pathname: '/(app)/safety-numbers', params: { peerId, peerName: paramName } })}
+            >
+              <Text variant="caption" color={colors.textSecondary}>🔒</Text>
+            </Pressable>
+          </View>
+        )}
       </View>
 
       <KeyboardAvoidingView
@@ -471,7 +545,9 @@ export default function ChatScreen() {
               ListEmptyComponent={
                 <View style={styles.emptyWrap}>
                   <Text variant="bodySmall" color={colors.textSecondary} style={{ textAlign: 'center' }}>
-                    Начните переписку — она будет зашифрована на вашем устройстве.
+                    {isGroup
+                      ? 'Группа создана. Начните переписку — она зашифрована Sender Keys.'
+                      : 'Начните переписку — она будет зашифрована на вашем устройстве.'}
                   </Text>
                 </View>
               }
@@ -537,10 +613,10 @@ export default function ChatScreen() {
         <Pressable style={styles.menuOverlay} onPress={() => setMenuMsg(null)}>
           <View style={[styles.menuSheet, { backgroundColor: colors.surface }]}>
             <MenuItem label="Ответить" onPress={handleReply} colors={colors} />
-            {menuMsg?.senderId === myId && (
+            {menuMsg?.senderId === myId && !isGroup && (
               <MenuItem label="Редактировать" onPress={handleEdit} colors={colors} />
             )}
-            {menuMsg?.senderId === myId && (
+            {menuMsg?.senderId === myId && !isGroup && (
               <MenuItem label="Удалить у всех" onPress={handleDeleteMsg} colors={colors} destructive />
             )}
             <MenuItem label="Отмена" onPress={() => setMenuMsg(null)} colors={colors} />
@@ -575,14 +651,11 @@ export default function ChatScreen() {
 
 function parseMediaFromPlaintext(msg: LocalMessage): MediaAttachment | null {
   if (!msg.mediaRef || !msg.plaintext) return null;
-  // The media attachment details come from the decrypted payload stored at send time
-  // For received messages, we need to re-parse from ciphertext — not available here.
-  // We store type info in the plaintext label: "[image] name.jpg"
   const match = msg.plaintext.match(/^\[(image|video|audio|document)\] (.+)$/);
   if (!match) return null;
   return {
     ref: msg.mediaRef,
-    key: '', // not stored here — only available from decrypted payload
+    key: '',
     iv: '',
     type: match[1] as MediaAttachment['type'],
     mimeType: 'application/octet-stream',
@@ -592,10 +665,11 @@ function parseMediaFromPlaintext(msg: LocalMessage): MediaAttachment | null {
 }
 
 function MessageRow({
-  msg, isMine, colors, onLongPress,
+  msg, isMine, senderName, colors, onLongPress,
 }: {
   msg: LocalMessage;
   isMine: boolean;
+  senderName?: string;
   colors: typeof Colors.light;
   onLongPress: () => void;
 }) {
@@ -605,6 +679,12 @@ function MessageRow({
 
   const content = (
     <View style={isMine ? styles.msgMine : styles.msgTheirs}>
+      {senderName && (
+        <Text variant="caption" color={colors.accent} style={{ marginBottom: 2 }}>
+          {senderName}
+        </Text>
+      )}
+
       {msg.replyToId && (
         <View style={[styles.quotedBar, { borderLeftColor: isMine ? colors.accent : colors.textSecondary }]}>
           <Text variant="caption" color={colors.textSecondary} numberOfLines={1}>
@@ -645,7 +725,6 @@ function MessageRow({
 
 function MediaPreview({ attachment, colors }: { attachment: MediaAttachment; colors: typeof Colors.light }) {
   if (!attachment.key) {
-    // No key available (legacy or error) — show placeholder
     return (
       <View style={[styles.mediaPlaceholder, { backgroundColor: colors.surface }]}>
         <Text variant="caption" color={colors.textSecondary}>
@@ -705,7 +784,8 @@ const styles = StyleSheet.create({
   },
   backBtn: { paddingHorizontal: 8, paddingVertical: 4, minWidth: 32 },
   headerCenter: { flex: 1, alignItems: 'center', gap: 2 },
-  safeNumBtn: { paddingHorizontal: 8, paddingVertical: 4, minWidth: 32, alignItems: 'flex-end' },
+  actionBtn: { paddingHorizontal: 8, paddingVertical: 4, minWidth: 32, alignItems: 'flex-end' },
+  headerRight: { flexDirection: 'row', alignItems: 'center' },
   kav: { flex: 1 },
   messageList: { paddingHorizontal: 16, paddingVertical: 12, gap: 4 },
   emptyWrap: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingTop: 80, paddingHorizontal: 48 },

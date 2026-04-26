@@ -5,6 +5,7 @@ import usersRoutes from './users.js';
 import keysRoutes from './keys.js';
 import conversationsRoutes from './conversations.js';
 import mediaRoutes from './media.js';
+import notificationsRoutes from './notifications.js';
 import wsRoute from './ws.js';
 
 const routes: FastifyPluginAsync = async (fastify) => {
@@ -14,6 +15,7 @@ const routes: FastifyPluginAsync = async (fastify) => {
   await fastify.register(keysRoutes, { prefix: '/keys' });
   await fastify.register(conversationsRoutes, { prefix: '/conversations' });
   await fastify.register(mediaRoutes, { prefix: '/media' });
+  await fastify.register(notificationsRoutes, { prefix: '/notifications' });
   await fastify.register(wsRoute);
 };
 

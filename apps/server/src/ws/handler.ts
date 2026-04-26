@@ -13,6 +13,7 @@ import {
   isOnline,
 } from './connections.js';
 import { setOnline, setOffline, refreshPresence } from './presence.js';
+import { pushToUser } from '../services/push.js';
 
 const PING_INTERVAL_MS = 30_000;
 const MSG_MAX_BYTES = 64 * 1024; // 64 KB ciphertext max
@@ -88,25 +89,25 @@ async function dispatch(
       break;
 
     case 'send': {
-      const { msgId, to, conversationId, ciphertext, mediaRef, expiresIn } = msg;
-
-      // Verify the recipient exists and is not blocked
-      const recipient = await db
-        .selectFrom('users')
-        .select('id')
-        .where('id', '=', to)
-        .where('deleted_at', 'is', null)
-        .executeTakeFirst();
-
-      if (!recipient) {
-        send(ws, { type: 'error', code: 'USER_NOT_FOUND', message: 'Recipient not found', relatedMsgId: msgId });
-        return;
-      }
+      const { msgId, to, conversationId, ciphertext, mediaRef, expiresIn, senderKeyIndex } = msg;
 
       const now = new Date();
       const expiresAt = expiresIn ? new Date(Date.now() + expiresIn * 1000) : null;
 
-      // Store in DB (delivery queue + history)
+      // For direct chats, verify recipient exists
+      if (to) {
+        const recipient = await db
+          .selectFrom('users').select('id')
+          .where('id', '=', to).where('deleted_at', 'is', null)
+          .executeTakeFirst();
+
+        if (!recipient) {
+          send(ws, { type: 'error', code: 'USER_NOT_FOUND', message: 'Recipient not found', relatedMsgId: msgId });
+          return;
+        }
+      }
+
+      // Store in DB
       await db.insertInto('messages').values({
         id: msgId,
         conversation_id: conversationId,
@@ -119,25 +120,62 @@ async function dispatch(
         deleted_for_everyone_at: null,
       }).execute();
 
-      // Ack to sender: message stored
+      // Ack to sender
       send(ws, { type: 'delivered', msgId, timestamp: now.getTime() });
 
-      // Deliver to recipient if online
-      const recipientWs = getConnection(to);
-      if (recipientWs && recipientWs.readyState === recipientWs.OPEN) {
-        const deliver: ServerDeliver = {
-          type: 'deliver',
-          msgId,
-          from: userId,
-          conversationId,
-          ciphertext,
-          ...(mediaRef != null && { mediaRef }),
-          timestamp: now.getTime(),
-          ...(expiresIn !== undefined && { expiresIn }),
-        };
-        send(recipientWs, deliver);
+      // Relay to recipients: direct → one, group → all members except sender
+      const recipientIds = to
+        ? [to]
+        : (await db
+            .selectFrom('conversation_members')
+            .select('user_id')
+            .where('conversation_id', '=', conversationId)
+            .where('user_id', '!=', userId)
+            .where('left_at', 'is', null)
+            .execute()
+          ).map((m) => m.user_id);
+
+      const deliver: ServerDeliver = {
+        type: 'deliver',
+        msgId,
+        from: userId,
+        conversationId,
+        ciphertext,
+        ...(mediaRef != null && { mediaRef }),
+        timestamp: now.getTime(),
+        ...(expiresIn !== undefined && { expiresIn }),
+        ...(senderKeyIndex !== undefined && { senderKeyIndex }),
+      };
+
+      // Get sender's display name for push notification title
+      const sender = await db
+        .selectFrom('users').select('display_name')
+        .where('id', '=', userId).executeTakeFirst();
+      const senderName = sender?.display_name ?? 'Новое сообщение';
+
+      for (const rid of recipientIds) {
+        const rws = getConnection(rid);
+        if (rws?.readyState === rws?.OPEN) {
+          send(rws, deliver);
+        } else {
+          // Recipient is offline — send push notification
+          pushToUser(db, rid, {
+            title: senderName,
+            body: 'Новое зашифрованное сообщение',
+            data: { conversationId, msgId, type: 'message' },
+          }).catch(() => {});
+        }
       }
-      // If offline — message stays in DB, flushed on next connect
+      break;
+    }
+
+    case 'skd': {
+      // Relay Sender Key Distribution to the target recipient
+      const { conversationId, to, ciphertext } = msg;
+      const recipientWs = getConnection(to);
+      if (recipientWs?.readyState === recipientWs?.OPEN) {
+        send(recipientWs, { type: 'skd', conversationId, from: userId, ciphertext });
+      }
       break;
     }
 
@@ -233,6 +271,44 @@ async function dispatch(
           userId: uid,
           status: online[i] === '1' ? 'online' : 'offline',
         });
+      }
+      break;
+    }
+
+    // ── WebRTC signaling relay ────────────────────────────────────────────────
+
+    case 'callOffer': {
+      const { to, conversationId, sdp, peerName } = msg;
+      const rws = getConnection(to);
+      if (rws?.readyState === rws?.OPEN) {
+        send(rws, { type: 'callOffer', from: userId, conversationId, sdp, peerName });
+      }
+      break;
+    }
+
+    case 'callAnswer': {
+      const { to, conversationId, sdp } = msg;
+      const rws = getConnection(to);
+      if (rws?.readyState === rws?.OPEN) {
+        send(rws, { type: 'callAnswer', from: userId, conversationId, sdp });
+      }
+      break;
+    }
+
+    case 'callIce': {
+      const { to, conversationId, candidate } = msg;
+      const rws = getConnection(to);
+      if (rws?.readyState === rws?.OPEN) {
+        send(rws, { type: 'callIce', from: userId, conversationId, candidate });
+      }
+      break;
+    }
+
+    case 'callEnd': {
+      const { to, conversationId } = msg;
+      const rws = getConnection(to);
+      if (rws?.readyState === rws?.OPEN) {
+        send(rws, { type: 'callEnd', from: userId, conversationId });
       }
       break;
     }

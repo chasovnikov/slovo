@@ -36,9 +36,14 @@ export default function ChatsListScreen() {
           <Text variant="label" color={colors.textSecondary}>⚙</Text>
         </Pressable>
         <Text variant="heading" color={colors.text}>Сообщения</Text>
-        <Pressable onPress={() => router.push('/(app)/new-chat')} style={styles.newChatBtn}>
-          <Text variant="label" color={colors.accent}>Написать</Text>
-        </Pressable>
+        <View style={styles.headerActions}>
+          <Pressable onPress={() => router.push('/(app)/group-create')} style={styles.headerBtn}>
+            <Text variant="caption" color={colors.accent}>Группа</Text>
+          </Pressable>
+          <Pressable onPress={() => router.push('/(app)/new-chat')} style={styles.headerBtn}>
+            <Text variant="label" color={colors.accent}>Написать</Text>
+          </Pressable>
+        </View>
       </View>
 
       <FlatList
@@ -49,7 +54,14 @@ export default function ChatsListScreen() {
             chat={item}
             colors={colors}
             scheme={scheme}
-            onPress={() => router.push(`/(app)/chat/${item.id}`)}
+            onPress={() => router.push({
+              pathname: '/(app)/chat/[id]',
+              params: {
+                id: item.id,
+                name: item.name ?? '',
+                type: item.type,
+              },
+            })}
           />
         )}
         ListEmptyComponent={
@@ -121,7 +133,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   settingsBtn: { paddingVertical: 4, minWidth: 40 },
-  newChatBtn: { paddingVertical: 4, minWidth: 40, alignItems: 'flex-end' },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  headerBtn: { paddingVertical: 4 },
   row: {
     flexDirection: 'row', alignItems: 'center',
     paddingHorizontal: 24, paddingVertical: 12,

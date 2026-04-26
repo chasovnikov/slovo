@@ -13,29 +13,51 @@ export type ClientMessage =
   | ClientDelete
   | ClientAck
   | ClientTyping
+  | ClientSKD
   | ClientPresenceSubscribe
-  | ClientPing;
+  | ClientPing
+  | ClientCallOffer
+  | ClientCallAnswer
+  | ClientCallIce
+  | ClientCallEnd;
 
 export type ServerMessage =
   | ServerDeliver
   | ServerDelivered
   | ServerEdited
   | ServerDeleted
+  | ServerSKD
   | ServerTyping
   | ServerPresence
   | ServerPong
-  | ServerError;
+  | ServerError
+  | ServerCallOffer
+  | ServerCallAnswer
+  | ServerCallIce
+  | ServerCallEnd;
 
 // Client → Server
 
 export interface ClientSend {
   type: 'send';
-  msgId: MessageId; // client-generated, for dedup
-  to: UserId;
+  msgId: MessageId;
+  /** Direct chat: recipient user ID. Group chat: omit — server relays to all members. */
+  to?: UserId;
   conversationId: ConversationId;
-  ciphertext: string; // base64-encoded Signal envelope
-  mediaRef?: string; // S3 object key for encrypted media
-  expiresIn?: number | null; // seconds until disappear, null = off
+  ciphertext: string;
+  mediaRef?: string;
+  expiresIn?: number | null;
+  /** Group Sender Key index — present for group messages */
+  senderKeyIndex?: number;
+}
+
+/** Sender Key Distribution — sent individually to each group member */
+export interface ClientSKD {
+  type: 'skd';
+  conversationId: ConversationId;
+  to: UserId; // one recipient
+  /** Signal-encrypted blob containing the Sender Key state */
+  ciphertext: string;
 }
 
 export interface ClientAck {
@@ -73,6 +95,36 @@ export interface ClientPing {
   type: 'ping';
 }
 
+// ─── WebRTC signaling (client → server) ──────────────────────────────────────
+
+export interface ClientCallOffer {
+  type: 'callOffer';
+  to: UserId;
+  conversationId: ConversationId;
+  sdp: string;
+  peerName: string; // caller's display name, relayed to callee
+}
+
+export interface ClientCallAnswer {
+  type: 'callAnswer';
+  to: UserId;
+  conversationId: ConversationId;
+  sdp: string;
+}
+
+export interface ClientCallIce {
+  type: 'callIce';
+  to: UserId;
+  conversationId: ConversationId;
+  candidate: string; // JSON-serialised RTCIceCandidate
+}
+
+export interface ClientCallEnd {
+  type: 'callEnd';
+  to: UserId;
+  conversationId: ConversationId;
+}
+
 // Server → Client
 
 export interface ServerDeliver {
@@ -104,6 +156,14 @@ export interface ServerDeleted {
   msgId: MessageId;
 }
 
+/** Relayed Sender Key Distribution — received from a group member */
+export interface ServerSKD {
+  type: 'skd';
+  conversationId: ConversationId;
+  from: UserId;
+  ciphertext: string;
+}
+
 export interface ServerTyping {
   type: 'typing';
   conversationId: ConversationId;
@@ -127,6 +187,36 @@ export interface ServerError {
   code: ErrorCode;
   message: string;
   relatedMsgId?: MessageId;
+}
+
+// ─── WebRTC signaling (server → client) ──────────────────────────────────────
+
+export interface ServerCallOffer {
+  type: 'callOffer';
+  from: UserId;
+  conversationId: ConversationId;
+  sdp: string;
+  peerName: string;
+}
+
+export interface ServerCallAnswer {
+  type: 'callAnswer';
+  from: UserId;
+  conversationId: ConversationId;
+  sdp: string;
+}
+
+export interface ServerCallIce {
+  type: 'callIce';
+  from: UserId;
+  conversationId: ConversationId;
+  candidate: string;
+}
+
+export interface ServerCallEnd {
+  type: 'callEnd';
+  from: UserId;
+  conversationId: ConversationId;
 }
 
 export type ErrorCode =

@@ -7,6 +7,7 @@ import { Text, Avatar } from '@slovo/ui';
 import { Spacing, Colors } from '@slovo/ui';
 import { useTheme } from '../../theme';
 import { useAuthStore } from '../../store/auth';
+import { useLockStore } from '../../store/lock';
 import { users as usersApi } from '../../services/api';
 
 type PrivacyLevel = 'everyone' | 'contacts' | 'nobody';
@@ -21,6 +22,7 @@ export default function SettingsScreen() {
   const router = useRouter();
   const { colors, scheme } = useTheme();
   const { user, logout } = useAuthStore();
+  const { enabled: biometricEnabled, supported: biometricSupported, setEnabled: setBiometricEnabled } = useLockStore();
 
   const [searchable, setSearchable] = useState(false);
   const [lastSeen, setLastSeen] = useState<PrivacyLevel>('contacts');
@@ -106,6 +108,19 @@ export default function SettingsScreen() {
           <Text variant="body" color={colors.text}>Последний раз онлайн</Text>
           <Text variant="bodySmall" color={colors.textSecondary}>{PRIVACY_LABELS[lastSeen]}</Text>
         </SettingRow>
+
+        <SectionHeader title="Безопасность" colors={colors} />
+
+        {biometricSupported && (
+          <SettingRow colors={colors}>
+            <Text variant="body" color={colors.text}>Блокировка по биометрии</Text>
+            <Switch
+              value={biometricEnabled}
+              onValueChange={(v) => void setBiometricEnabled(v)}
+              trackColor={{ true: colors.accent }}
+            />
+          </SettingRow>
+        )}
 
         <SectionHeader title="Аккаунт" colors={colors} />
 
