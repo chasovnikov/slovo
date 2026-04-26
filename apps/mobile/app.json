@@ -1,0 +1,54 @@
+{
+  "expo": {
+    "name": "Slovo",
+    "slug": "slovo",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FAFAF7"
+    },
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "io.slovo.app",
+      "infoPlist": {
+        "NSContactsUsageDescription": "Slovo использует контакты, чтобы найти ваших знакомых в приложении. Контакты остаются на вашем устройстве — мы отправляем только хеши номеров для сопоставления.",
+        "NSMicrophoneUsageDescription": "Slovo нужен доступ к микрофону для голосовых сообщений и звонков.",
+        "NSCameraUsageDescription": "Slovo нужен доступ к камере для отправки фото и видео.",
+        "NSPhotoLibraryUsageDescription": "Slovo нужен доступ к фотогалерее для отправки изображений."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#FAFAF7"
+      },
+      "package": "io.slovo.app",
+      "permissions": [
+        "READ_CONTACTS",
+        "RECORD_AUDIO",
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-font",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#2C5F4F"
+        }
+      ]
+    ],
+    "scheme": "slovo",
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

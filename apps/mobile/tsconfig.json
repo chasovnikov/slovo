@@ -1,0 +1,10 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "paths": {
+      "@slovo/protocol": ["../../packages/protocol/src/index.ts"],
+      "@slovo/ui": ["../../packages/ui/src/index.ts"]
+    }
+  }
+}
