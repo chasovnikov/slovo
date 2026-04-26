@@ -4,11 +4,12 @@ import React, {
 import {
   View, FlatList, StyleSheet, SafeAreaView, TextInput, Pressable,
   KeyboardAvoidingView, Platform, Modal, Alert, ActivityIndicator,
+  ActionSheetIOS,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { randomUUID } from 'expo-crypto';
-import { Text, Avatar } from '@slovo/ui';
-import { Typography, Spacing, MessageBarHeight, Colors } from '@slovo/ui';
+import { Text } from '@slovo/ui';
+import { Typography, MessageBarHeight, Colors } from '@slovo/ui';
 import { useTheme } from '../../theme';
 import { useAuthStore } from '../../store/auth';
 import { useSignalStore } from '../../store/signal';
@@ -19,6 +20,8 @@ import {
   deleteMessageLocally, upsertConversation, updateConversationTimer,
   type LocalMessage,
 } from '../../services/db';
+import { pickImage, pickVideo, pickDocument, uploadMedia, type MediaAttachment } from '../../services/media';
+import { ImageMessage, VideoMessage, AudioMessage, DocumentMessage } from './MediaMessage';
 import type { ServerMessage } from '@slovo/protocol';
 
 // ─── Disappearing timer options ───────────────────────────────────────────────
@@ -51,6 +54,7 @@ export default function ChatScreen() {
   const [showTimerModal, setShowTimerModal] = useState(false);
   const [menuMsg, setMenuMsg] = useState<LocalMessage | null>(null);
   const [loading, setLoading] = useState(true);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
 
   const typingTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<FlatList<LocalMessage>>(null);
@@ -285,6 +289,72 @@ export default function ChatScreen() {
     }
   }, [draft, conversationId, peerId, myId, replyTo, editing, encrypt, disappearingTimer, peerName]);
 
+  // ─── Media send ────────────────────────────────────────────────────────────
+
+  const handleAttach = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      ActionSheetIOS.showActionSheetWithOptions(
+        { options: ['Отмена', 'Фото', 'Видео', 'Документ'], cancelButtonIndex: 0 },
+        async (idx) => {
+          if (idx === 1) await sendMediaFile(await pickImage());
+          if (idx === 2) await sendMediaFile(await pickVideo());
+          if (idx === 3) await sendMediaFile(await pickDocument());
+        },
+      );
+    } else {
+      // Android: show custom modal or just pick image for simplicity
+      pickImage().then((f) => sendMediaFile(f)).catch(() => {});
+    }
+  }, [conversationId, peerId]);
+
+  const sendMediaFile = useCallback(async (file: Awaited<ReturnType<typeof pickImage>>) => {
+    if (!file || !conversationId || !peerId) return;
+    setUploadingMedia(true);
+
+    try {
+      const attachment = await uploadMedia(file);
+      await sendWithAttachment(attachment);
+    } catch {
+      Alert.alert('Ошибка', 'Не удалось отправить медиафайл.');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }, [conversationId, peerId]);
+
+  const sendWithAttachment = useCallback(async (attachment: MediaAttachment) => {
+    if (!conversationId || !peerId) return;
+
+    const msgId = randomUUID();
+    const timestamp = Date.now();
+    const payload = JSON.stringify({ text: '', media: attachment });
+
+    const localMsg: LocalMessage = {
+      id: msgId,
+      conversationId,
+      senderId: myId,
+      plaintext: `[${attachment.type}] ${attachment.name}`,
+      ciphertext: '',
+      mediaRef: attachment.ref,
+      timestamp,
+      expiresAt: null,
+      editedAt: null,
+      deletedLocally: false,
+      status: 'sending',
+      replyToId: null,
+      replyPreview: null,
+    };
+
+    setMessages((prev) => [...prev, localMsg]);
+
+    try {
+      const ciphertext = await encrypt(peerId, payload);
+      await insertMessage({ ...localMsg, ciphertext });
+      wsManager.send({ type: 'send', msgId, to: peerId, conversationId, ciphertext, mediaRef: attachment.ref });
+    } catch {
+      setMessages((prev) => prev.map((m) => m.id === msgId ? { ...m, status: 'failed' as const } : m));
+    }
+  }, [conversationId, peerId, myId, encrypt]);
+
   // ─── Typing indicator ──────────────────────────────────────────────────────
 
   const handleDraftChange = useCallback((text: string) => {
@@ -426,6 +496,17 @@ export default function ChatScreen() {
 
         {/* Input bar */}
         <View style={[styles.inputBar, { borderTopColor: colors.border, backgroundColor: colors.background }]}>
+          <Pressable
+            style={[styles.attachBtn, { backgroundColor: colors.surface }]}
+            onPress={handleAttach}
+            disabled={uploadingMedia}
+            accessibilityLabel="Прикрепить файл"
+          >
+            {uploadingMedia
+              ? <ActivityIndicator size="small" color={colors.accent} />
+              : <Text variant="label" color={colors.textSecondary}>＋</Text>
+            }
+          </Pressable>
           <TextInput
             style={[
               styles.textInput,
@@ -492,6 +573,24 @@ export default function ChatScreen() {
 
 // ─── MessageRow ───────────────────────────────────────────────────────────────
 
+function parseMediaFromPlaintext(msg: LocalMessage): MediaAttachment | null {
+  if (!msg.mediaRef || !msg.plaintext) return null;
+  // The media attachment details come from the decrypted payload stored at send time
+  // For received messages, we need to re-parse from ciphertext — not available here.
+  // We store type info in the plaintext label: "[image] name.jpg"
+  const match = msg.plaintext.match(/^\[(image|video|audio|document)\] (.+)$/);
+  if (!match) return null;
+  return {
+    ref: msg.mediaRef,
+    key: '', // not stored here — only available from decrypted payload
+    iv: '',
+    type: match[1] as MediaAttachment['type'],
+    mimeType: 'application/octet-stream',
+    name: match[2],
+    size: 0,
+  };
+}
+
 function MessageRow({
   msg, isMine, colors, onLongPress,
 }: {
@@ -502,50 +601,66 @@ function MessageRow({
 }) {
   const time = new Date(msg.timestamp).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
   const text = msg.plaintext ?? '🔒 зашифровано';
+  const media = parseMediaFromPlaintext(msg);
+
+  const content = (
+    <View style={isMine ? styles.msgMine : styles.msgTheirs}>
+      {msg.replyToId && (
+        <View style={[styles.quotedBar, { borderLeftColor: isMine ? colors.accent : colors.textSecondary }]}>
+          <Text variant="caption" color={colors.textSecondary} numberOfLines={1}>
+            {msg.replyPreview ?? '…'}
+          </Text>
+        </View>
+      )}
+
+      {media
+        ? <MediaPreview attachment={media} colors={colors} />
+        : <Text variant="body" color={colors.text}>{text}</Text>
+      }
+
+      <View style={styles.metaRow}>
+        {msg.editedAt && <Text variant="caption" color={colors.textSecondary}>изм.{'  '}</Text>}
+        <Text variant="caption" color={colors.textSecondary}>{time}</Text>
+        {isMine && msg.status === 'sending' && <Text variant="caption" color={colors.textSecondary}>{'  '}·</Text>}
+        {isMine && msg.status === 'delivered' && <Text variant="caption" color={colors.accent}>{'  '}✓✓</Text>}
+        {isMine && msg.status === 'failed' && <Text variant="caption" color={colors.destructive}>{'  '}!</Text>}
+      </View>
+    </View>
+  );
 
   return (
     <Pressable onLongPress={onLongPress} delayLongPress={400}>
-      {isMine ? (
-        <View style={[styles.msgRow, styles.msgRowMine]}>
-          <View style={styles.msgMine}>
-            {msg.replyToId && (
-              <View style={[styles.quotedBar, { borderLeftColor: colors.accent }]}>
-                <Text variant="caption" color={colors.textSecondary} numberOfLines={1}>
-                  {msg.replyPreview ?? '…'}
-                </Text>
-              </View>
-            )}
-            <Text variant="body" color={colors.text}>{text}</Text>
-            <View style={styles.metaRow}>
-              {msg.editedAt && <Text variant="caption" color={colors.textSecondary}>изм.{'  '}</Text>}
-              <Text variant="caption" color={colors.textSecondary}>{time}</Text>
-              {msg.status === 'sending' && <Text variant="caption" color={colors.textSecondary}>{'  '}·</Text>}
-              {msg.status === 'delivered' && <Text variant="caption" color={colors.accent}>{'  '}✓✓</Text>}
-              {msg.status === 'failed' && <Text variant="caption" color={colors.destructive}>{'  '}!</Text>}
-            </View>
+      {isMine
+        ? <View style={[styles.msgRow, styles.msgRowMine]}>{content}</View>
+        : (
+          <View style={[styles.msgRow, styles.msgRowTheirs]}>
+            <View style={[styles.accentBar, { backgroundColor: colors.accent }]} />
+            {content}
           </View>
-        </View>
-      ) : (
-        <View style={[styles.msgRow, styles.msgRowTheirs]}>
-          <View style={[styles.accentBar, { backgroundColor: colors.accent }]} />
-          <View style={styles.msgTheirs}>
-            {msg.replyToId && (
-              <View style={[styles.quotedBar, { borderLeftColor: colors.textSecondary }]}>
-                <Text variant="caption" color={colors.textSecondary} numberOfLines={1}>
-                  {msg.replyPreview ?? '…'}
-                </Text>
-              </View>
-            )}
-            <Text variant="body" color={colors.text}>{text}</Text>
-            <View style={styles.metaRow}>
-              {msg.editedAt && <Text variant="caption" color={colors.textSecondary}>изм.{'  '}</Text>}
-              <Text variant="caption" color={colors.textSecondary}>{time}</Text>
-            </View>
-          </View>
-        </View>
-      )}
+        )
+      }
     </Pressable>
   );
+}
+
+function MediaPreview({ attachment, colors }: { attachment: MediaAttachment; colors: typeof Colors.light }) {
+  if (!attachment.key) {
+    // No key available (legacy or error) — show placeholder
+    return (
+      <View style={[styles.mediaPlaceholder, { backgroundColor: colors.surface }]}>
+        <Text variant="caption" color={colors.textSecondary}>
+          {attachment.type === 'image' ? '🖼' : attachment.type === 'video' ? '🎬' : attachment.type === 'audio' ? '🎵' : '📄'}{' '}
+          {attachment.name}
+        </Text>
+      </View>
+    );
+  }
+  switch (attachment.type) {
+    case 'image': return <ImageMessage attachment={attachment} colors={colors} />;
+    case 'video': return <VideoMessage attachment={attachment} colors={colors} />;
+    case 'audio': return <AudioMessage attachment={attachment} colors={colors} />;
+    case 'document': return <DocumentMessage attachment={attachment} colors={colors} />;
+  }
 }
 
 // ─── MenuItem ─────────────────────────────────────────────────────────────────
@@ -617,11 +732,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12, paddingVertical: 8, gap: 8,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
+  attachBtn: {
+    width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center',
+  },
   textInput: {
     flex: 1, borderRadius: 20, paddingHorizontal: 16, paddingVertical: 10, maxHeight: 120,
   },
   sendBtn: {
     width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center',
+  },
+  mediaPlaceholder: {
+    paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
   },
   menuOverlay: {
     flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', justifyContent: 'flex-end',
