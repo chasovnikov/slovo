@@ -3,11 +3,11 @@
   "compilerOptions": {
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "isolatedModules": true,
     "outDir": "./dist",
-    "rootDir": "./src",
     "paths": {
       "@slovo/protocol": ["../../packages/protocol/src/index.ts"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "tests"]
 }

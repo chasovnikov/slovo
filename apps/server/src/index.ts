@@ -5,6 +5,7 @@ import rateLimit from '@fastify/rate-limit';
 import { config } from './config.js';
 import postgresPlugin from './plugins/postgres.js';
 import redisPlugin from './plugins/redis.js';
+import jwtPlugin from './plugins/jwt.js';
 import routes from './routes/index.js';
 
 async function build() {
@@ -34,7 +35,13 @@ async function build() {
 
   await fastify.register(postgresPlugin);
   await fastify.register(redisPlugin);
+  await fastify.register(jwtPlugin);
   await fastify.register(websocket);
+
+  // Root redirect → useful when opening localhost in browser
+  fastify.get('/', async (_req, reply) => {
+    reply.redirect('/api/v1/health');
+  });
 
   // Routes
   await fastify.register(routes, { prefix: '/api/v1' });
