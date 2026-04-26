@@ -100,6 +100,14 @@ async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
       UPDATE schema_version SET version = 1;
     `);
   }
+
+  if (current < 2) {
+    await db.execAsync(`
+      ALTER TABLE messages ADD COLUMN reply_to_id TEXT;
+      ALTER TABLE messages ADD COLUMN reply_preview TEXT;
+      UPDATE schema_version SET version = 2;
+    `);
+  }
 }
 
 // ─── Conversation helpers ─────────────────────────────────────────────────────
@@ -166,6 +174,8 @@ export interface LocalMessage {
   editedAt: number | null;
   deletedLocally: boolean;
   status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+  replyToId: string | null;
+  replyPreview: string | null;
 }
 
 export async function getMessages(
@@ -189,11 +199,44 @@ export async function insertMessage(msg: LocalMessage): Promise<void> {
   await db.runAsync(
     `INSERT OR REPLACE INTO messages
        (id, conversation_id, sender_id, plaintext, ciphertext, media_ref,
-        timestamp, expires_at, edited_at, deleted_locally, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        timestamp, expires_at, edited_at, deleted_locally, status, reply_to_id, reply_preview)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [msg.id, msg.conversationId, msg.senderId, msg.plaintext, msg.ciphertext,
      msg.mediaRef, msg.timestamp, msg.expiresAt, msg.editedAt,
-     msg.deletedLocally ? 1 : 0, msg.status],
+     msg.deletedLocally ? 1 : 0, msg.status, msg.replyToId, msg.replyPreview],
+  );
+}
+
+export async function updateMessagePlaintext(
+  id: string,
+  plaintext: string,
+  editedAt?: number,
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE messages SET plaintext = ?, edited_at = COALESCE(?, edited_at) WHERE id = ?`,
+    [plaintext, editedAt ?? null, id],
+  );
+}
+
+export async function updateMessageStatus(id: string, status: LocalMessage['status']): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE messages SET status = ? WHERE id = ?', [status, id]);
+}
+
+export async function deleteMessageLocally(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE messages SET deleted_locally = 1, plaintext = NULL WHERE id = ?', [id]);
+}
+
+export async function updateConversationTimer(
+  id: string,
+  disappearingTimer: number | null,
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    'UPDATE conversations SET disappearing_timer = ? WHERE id = ?',
+    [disappearingTimer, id],
   );
 }
 
@@ -210,5 +253,7 @@ function rowToMessage(r: Record<string, unknown>): LocalMessage {
     editedAt: r['edited_at'] as number | null,
     deletedLocally: (r['deleted_locally'] as number) === 1,
     status: r['status'] as LocalMessage['status'],
+    replyToId: (r['reply_to_id'] as string | null) ?? null,
+    replyPreview: (r['reply_preview'] as string | null) ?? null,
   };
 }

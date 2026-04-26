@@ -141,6 +141,63 @@ async function dispatch(
       break;
     }
 
+    case 'edit': {
+      const { msgId, conversationId, to, newCiphertext } = msg;
+
+      const existing = await db
+        .selectFrom('messages')
+        .select(['sender_id', 'deleted_for_everyone_at'])
+        .where('id', '=', msgId)
+        .where('conversation_id', '=', conversationId)
+        .executeTakeFirst();
+
+      if (!existing || existing.sender_id !== userId || existing.deleted_for_everyone_at) {
+        send(ws, { type: 'error', code: 'USER_NOT_FOUND', message: 'Cannot edit this message', relatedMsgId: msgId });
+        return;
+      }
+
+      const now = new Date();
+      await db.updateTable('messages')
+        .set({ ciphertext: newCiphertext, edited_at: now })
+        .where('id', '=', msgId)
+        .execute();
+
+      const recipientWs = getConnection(to);
+      if (recipientWs?.readyState === recipientWs?.OPEN) {
+        send(recipientWs, { type: 'edited', msgId, newCiphertext, editedAt: now.getTime() });
+      }
+      send(ws, { type: 'edited', msgId, newCiphertext, editedAt: now.getTime() });
+      break;
+    }
+
+    case 'delete': {
+      const { msgId, conversationId, to } = msg;
+
+      const existing = await db
+        .selectFrom('messages')
+        .select(['sender_id', 'deleted_for_everyone_at'])
+        .where('id', '=', msgId)
+        .where('conversation_id', '=', conversationId)
+        .executeTakeFirst();
+
+      if (!existing || existing.sender_id !== userId || existing.deleted_for_everyone_at) {
+        send(ws, { type: 'error', code: 'USER_NOT_FOUND', message: 'Cannot delete this message', relatedMsgId: msgId });
+        return;
+      }
+
+      await db.updateTable('messages')
+        .set({ deleted_for_everyone_at: new Date() })
+        .where('id', '=', msgId)
+        .execute();
+
+      const recipientWs = getConnection(to);
+      if (recipientWs?.readyState === recipientWs?.OPEN) {
+        send(recipientWs, { type: 'deleted', msgId });
+      }
+      send(ws, { type: 'deleted', msgId });
+      break;
+    }
+
     case 'ack': {
       // Mark message as delivered (no-op in Phase 1 — read receipts are client-side)
       break;

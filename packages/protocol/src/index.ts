@@ -9,6 +9,8 @@ export type Timestamp = number; // Unix ms
 
 export type ClientMessage =
   | ClientSend
+  | ClientEdit
+  | ClientDelete
   | ClientAck
   | ClientTyping
   | ClientPresenceSubscribe
@@ -17,6 +19,8 @@ export type ClientMessage =
 export type ServerMessage =
   | ServerDeliver
   | ServerDelivered
+  | ServerEdited
+  | ServerDeleted
   | ServerTyping
   | ServerPresence
   | ServerPong
@@ -50,6 +54,21 @@ export interface ClientPresenceSubscribe {
   userIds: UserId[];
 }
 
+export interface ClientEdit {
+  type: 'edit';
+  msgId: MessageId;
+  conversationId: ConversationId;
+  to: UserId;
+  newCiphertext: string;
+}
+
+export interface ClientDelete {
+  type: 'delete';
+  msgId: MessageId;
+  conversationId: ConversationId;
+  to: UserId;
+}
+
 export interface ClientPing {
   type: 'ping';
 }
@@ -70,7 +89,19 @@ export interface ServerDeliver {
 export interface ServerDelivered {
   type: 'delivered';
   msgId: MessageId;
-  timestamp: Timestamp; // when server received+queued
+  timestamp: Timestamp;
+}
+
+export interface ServerEdited {
+  type: 'edited';
+  msgId: MessageId;
+  newCiphertext: string;
+  editedAt: Timestamp;
+}
+
+export interface ServerDeleted {
+  type: 'deleted';
+  msgId: MessageId;
 }
 
 export interface ServerTyping {

@@ -181,6 +181,22 @@ export const users = {
     apiFetch<{ ok: boolean }>('/users/me', { method: 'DELETE' }),
 };
 
+// ─── Conversation endpoints ───────────────────────────────────────────────────
+
+export const conversations = {
+  getOrCreate: (userId: string) =>
+    apiFetch<{ conversationId: string }>('/conversations/direct', {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    }),
+
+  setTimer: (conversationId: string, seconds: number | null) =>
+    apiFetch<{ ok: boolean }>(`/conversations/${conversationId}/timer`, {
+      method: 'PATCH',
+      body: JSON.stringify({ seconds }),
+    }),
+};
+
 // ─── Keys endpoints ───────────────────────────────────────────────────────────
 
 export const keys = {
