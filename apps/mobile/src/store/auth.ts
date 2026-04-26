@@ -1,54 +1,84 @@
 import { create } from 'zustand';
-import * as SecureStore from 'expo-secure-store';
+import { auth as authApi, users as usersApi, saveTokens, clearTokens, getAccessToken, getRefreshToken } from '../services/api';
 
-interface User {
+export interface User {
   id: string;
   displayName: string;
-  username?: string;
-  avatarUrl?: string;
-  bio?: string;
+  username: string | null;
+  avatarUrl: string | null;
+  bio: string | null;
 }
 
 interface AuthState {
   user: User | null;
-  accessToken: string | null;
   isLoading: boolean;
-  setUser: (user: User, accessToken: string) => void;
-  clearSession: () => void;
+  setUser: (user: User) => void;
   loadSession: () => Promise<void>;
+  sendCode: (phone: string) => Promise<void>;
+  verifyCode: (phone: string, code: string) => Promise<{ isNewUser: boolean }>;
+  updateProfile: (data: { displayName?: string; bio?: string }) => Promise<void>;
+  setUsername: (username: string | null) => Promise<void>;
+  logout: () => Promise<void>;
 }
 
-const REFRESH_TOKEN_KEY = 'slovo.refresh_token';
-
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
-  accessToken: null,
   isLoading: true,
 
-  setUser: (user, accessToken) => {
-    set({ user, accessToken, isLoading: false });
-  },
-
-  clearSession: async () => {
-    await SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY);
-    set({ user: null, accessToken: null, isLoading: false });
-  },
+  setUser: (user) => set({ user }),
 
   loadSession: async () => {
     try {
-      const refreshToken = await SecureStore.getItemAsync(REFRESH_TOKEN_KEY);
-      if (!refreshToken) {
+      const token = await getAccessToken();
+      if (!token) {
         set({ isLoading: false });
         return;
       }
-      // TODO (Step 1): exchange refresh token for access token via API
-      set({ isLoading: false });
+      const me = await usersApi.me();
+      set({ user: me, isLoading: false });
     } catch {
-      set({ isLoading: false });
+      await clearTokens();
+      set({ user: null, isLoading: false });
     }
   },
-}));
 
-export async function storeRefreshToken(token: string) {
-  await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, token);
-}
+  sendCode: async (phone) => {
+    await authApi.sendCode(phone);
+  },
+
+  verifyCode: async (phone, code) => {
+    const result = await authApi.verifyCode(phone, code);
+    await saveTokens(result.accessToken, result.refreshToken);
+    set({ user: result.user });
+    return { isNewUser: result.isNewUser };
+  },
+
+  updateProfile: async (data) => {
+    await usersApi.updateProfile(data);
+    const current = get().user;
+    if (current) {
+      set({
+        user: {
+          ...current,
+          displayName: data.displayName ?? current.displayName,
+          bio: data.bio !== undefined ? data.bio : current.bio,
+        },
+      });
+    }
+  },
+
+  setUsername: async (username) => {
+    await usersApi.setUsername(username);
+    const current = get().user;
+    if (current) set({ user: { ...current, username } });
+  },
+
+  logout: async () => {
+    try {
+      const refreshToken = await getRefreshToken();
+      if (refreshToken) await authApi.logout(refreshToken);
+    } catch {}
+    await clearTokens();
+    set({ user: null });
+  },
+}));

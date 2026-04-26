@@ -42,7 +42,7 @@ export async function handleConnection(
     }
   }, PING_INTERVAL_MS);
 
-  ws.on('message', async (raw) => {
+  ws.on('message', async (raw: Buffer | ArrayBuffer | Buffer[]) => {
     if (raw.toString().length > MSG_MAX_BYTES) {
       send(ws, { type: 'error', code: 'MESSAGE_TOO_LARGE', message: 'Max 64 KB' });
       return;
@@ -69,7 +69,7 @@ export async function handleConnection(
     broadcastPresence(userId, false);
   });
 
-  ws.on('error', (err) => {
+  ws.on('error', (err: Error) => {
     log.warn({ err, userId }, 'WebSocket error');
   });
 }
@@ -131,9 +131,9 @@ async function dispatch(
           from: userId,
           conversationId,
           ciphertext,
-          mediaRef,
+          ...(mediaRef != null && { mediaRef }),
           timestamp: now.getTime(),
-          expiresIn,
+          ...(expiresIn !== undefined && { expiresIn }),
         };
         send(recipientWs, deliver);
       }
@@ -221,7 +221,7 @@ async function flushQueue(
       from: msg.sender_id,
       conversationId: msg.conversation_id,
       ciphertext: msg.ciphertext,
-      mediaRef: msg.media_ref ?? undefined,
+      ...(msg.media_ref != null && { mediaRef: msg.media_ref }),
       timestamp: msg.timestamp.getTime(),
       expiresIn: msg.expires_at
         ? Math.max(0, Math.floor((msg.expires_at.getTime() - Date.now()) / 1000))

@@ -1,45 +1,48 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, FlatList, Pressable, StyleSheet, SafeAreaView } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Text, Avatar } from '@slovo/ui';
 import { Spacing } from '@slovo/ui';
 import { useTheme } from '../../theme';
-
-// Placeholder shape — replaced with real data in Step 5
-interface ChatPreview {
-  id: string;
-  name: string;
-  avatarUrl?: string;
-  lastMessage: string;
-  timestamp: string;
-  unread: number;
-}
-
-const MOCK_CHATS: ChatPreview[] = [];
+import { getConversations, type LocalConversation } from '../../services/db';
+import { wsManager } from '../../services/ws';
 
 export default function ChatsListScreen() {
   const router = useRouter();
   const { colors, scheme } = useTheme();
+  const [chats, setChats] = useState<LocalConversation[]>([]);
+
+  useEffect(() => {
+    loadChats();
+    // Connect WebSocket on mount
+    wsManager.connect();
+
+    // Reload on incoming messages
+    const off = wsManager.on((msg) => {
+      if (msg['type'] === 'deliver') loadChats();
+    });
+    return off;
+  }, []);
+
+  async function loadChats() {
+    const convs = await getConversations();
+    setChats(convs);
+  }
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]}>
       <View style={[styles.header, { borderBottomColor: colors.border }]}>
-        <Text variant="heading" color={colors.text}>
-          Сообщения
-        </Text>
-        <Pressable
-          onPress={() => router.push('/(app)/new-chat')}
-          accessibilityLabel="Новый чат"
-          style={styles.newChatBtn}
-        >
-          <Text variant="label" color={colors.accent}>
-            Написать
-          </Text>
+        <Pressable onPress={() => router.push('/(app)/settings')} style={styles.settingsBtn}>
+          <Text variant="label" color={colors.textSecondary}>⚙</Text>
+        </Pressable>
+        <Text variant="heading" color={colors.text}>Сообщения</Text>
+        <Pressable onPress={() => router.push('/(app)/new-chat')} style={styles.newChatBtn}>
+          <Text variant="label" color={colors.accent}>Написать</Text>
         </Pressable>
       </View>
 
       <FlatList
-        data={MOCK_CHATS}
+        data={chats}
         keyExtractor={(item) => item.id}
         renderItem={({ item }) => (
           <ChatRow
@@ -50,7 +53,7 @@ export default function ChatsListScreen() {
           />
         )}
         ListEmptyComponent={
-          <View style={styles.empty}>
+          <View style={styles.emptyContainer}>
             <Text variant="body" color={colors.textSecondary} style={styles.emptyText}>
               Здесь появятся ваши разговоры.
             </Text>
@@ -59,23 +62,23 @@ export default function ChatsListScreen() {
             </Text>
           </View>
         }
-        contentContainerStyle={MOCK_CHATS.length === 0 ? styles.emptyContainer : undefined}
       />
     </SafeAreaView>
   );
 }
 
 function ChatRow({
-  chat,
-  colors,
-  scheme,
-  onPress,
+  chat, colors, scheme, onPress,
 }: {
-  chat: ChatPreview;
+  chat: LocalConversation;
   colors: ReturnType<typeof useTheme>['colors'];
   scheme: ReturnType<typeof useTheme>['scheme'];
   onPress: () => void;
 }) {
+  const time = chat.lastMessageTime
+    ? new Date(chat.lastMessageTime).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+    : '';
+
   return (
     <Pressable
       style={({ pressed }) => [
@@ -85,24 +88,22 @@ function ChatRow({
       ]}
       onPress={onPress}
     >
-      <Avatar name={chat.name} uri={chat.avatarUrl} size="md" scheme={scheme} />
+      <Avatar name={chat.name ?? '?'} size="md" scheme={scheme} />
       <View style={styles.rowContent}>
         <View style={styles.rowTop}>
           <Text variant="label" color={colors.text} numberOfLines={1} style={styles.rowName}>
-            {chat.name}
+            {chat.name ?? 'Чат'}
           </Text>
-          <Text variant="caption" color={colors.textSecondary}>
-            {chat.timestamp}
-          </Text>
+          <Text variant="caption" color={colors.textSecondary}>{time}</Text>
         </View>
         <View style={styles.rowBottom}>
           <Text variant="bodySmall" color={colors.textSecondary} numberOfLines={1} style={styles.rowPreview}>
-            {chat.lastMessage}
+            {chat.lastMessageText ?? ''}
           </Text>
-          {chat.unread > 0 && (
+          {chat.unreadCount > 0 && (
             <View style={[styles.badge, { backgroundColor: colors.accent }]}>
               <Text variant="caption" color="#fff">
-                {chat.unread > 99 ? '99+' : chat.unread}
+                {chat.unreadCount > 99 ? '99+' : chat.unreadCount}
               </Text>
             </View>
           )}
@@ -115,23 +116,16 @@ function ChatRow({
 const styles = StyleSheet.create({
   safe: { flex: 1 },
   header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 24, paddingVertical: 16,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  newChatBtn: {
-    paddingVertical: 4,
-  },
+  settingsBtn: { paddingVertical: 4, minWidth: 40 },
+  newChatBtn: { paddingVertical: 4, minWidth: 40, alignItems: 'flex-end' },
   row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 24,
-    paddingVertical: 12,
-    gap: Spacing['3'],
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row', alignItems: 'center',
+    paddingHorizontal: 24, paddingVertical: 12,
+    gap: Spacing['3'], borderBottomWidth: StyleSheet.hairlineWidth,
   },
   rowContent: { flex: 1, gap: 4 },
   rowTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
@@ -139,14 +133,9 @@ const styles = StyleSheet.create({
   rowBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   rowPreview: { flex: 1, marginRight: 8 },
   badge: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 6,
+    minWidth: 20, height: 20, borderRadius: 10,
+    alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6,
   },
-  empty: { gap: 8, alignItems: 'center' },
-  emptyContainer: { flex: 1, justifyContent: 'center', paddingHorizontal: 32 },
-  emptyText: { textAlign: 'center' },
+  emptyContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingTop: 120, gap: 8 },
+  emptyText: { textAlign: 'center', paddingHorizontal: 32 },
 });

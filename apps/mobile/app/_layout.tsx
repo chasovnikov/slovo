@@ -9,6 +9,7 @@ import {
   Onest_700Bold,
 } from '@expo-google-fonts/onest';
 import { useAuthStore } from '../src/store/auth';
+import { wsManager } from '../src/services/ws';
 
 SplashScreen.preventAutoHideAsync();
 
@@ -20,11 +21,20 @@ export default function RootLayout() {
     'Onest-Bold': Onest_700Bold,
   });
 
-  const { loadSession, isLoading } = useAuthStore();
+  const { loadSession, isLoading, user } = useAuthStore();
 
   useEffect(() => {
     loadSession();
   }, []);
+
+  // Connect WS when user is authenticated
+  useEffect(() => {
+    if (user) {
+      wsManager.connect();
+    } else {
+      wsManager.disconnect();
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     if ((fontsLoaded || fontError) && !isLoading) {
@@ -37,6 +47,7 @@ export default function RootLayout() {
 
   return (
     <Stack screenOptions={{ headerShown: false }}>
+      <Stack.Screen name="index" />
       <Stack.Screen name="auth" />
       <Stack.Screen name="(app)" />
     </Stack>

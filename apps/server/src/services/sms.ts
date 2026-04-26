@@ -27,7 +27,7 @@ class TwilioSmsProvider implements SmsProvider {
         Authorization: `Basic ${Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64')}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: new URLSearchParams({ To: `+${phone}`, From: TWILIO_FROM_NUMBER, Body: body }),
+      body: new URLSearchParams({ To: `+${phone}`, From: TWILIO_FROM_NUMBER, Body: body }).toString(),
     });
 
     if (!res.ok) {
