@@ -9,6 +9,7 @@ import {
   Onest_700Bold,
 } from '@expo-google-fonts/onest';
 import { useAuthStore } from '../src/store/auth';
+import { useSignalStore } from '../src/store/signal';
 import { wsManager } from '../src/services/ws';
 
 SplashScreen.preventAutoHideAsync();
@@ -22,15 +23,18 @@ export default function RootLayout() {
   });
 
   const { loadSession, isLoading, user } = useAuthStore();
+  const { loadOrGenerate, registerIfNeeded } = useSignalStore();
 
   useEffect(() => {
     loadSession();
+    loadOrGenerate();
   }, []);
 
-  // Connect WS when user is authenticated
+  // Connect WS and register Signal keys when user is authenticated
   useEffect(() => {
     if (user) {
       wsManager.connect();
+      registerIfNeeded().catch(() => {});
     } else {
       wsManager.disconnect();
     }

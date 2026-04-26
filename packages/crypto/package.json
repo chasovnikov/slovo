@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+    "test": "node --experimental-vm-modules ../../node_modules/.bin/jest"
   },
   "devDependencies": {
     "typescript": "*",
@@ -17,6 +17,7 @@
     "ts-jest": "^29.1.4"
   },
   "dependencies": {
-    "@signalapp/libsignal-client": "^0.51.0"
+    "@signalapp/libsignal-client": "^0.51.0",
+    "@slovo/protocol": "*"
   }
 }

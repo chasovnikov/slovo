@@ -21,7 +21,7 @@ export default function ChatsListScreen() {
     const off = wsManager.on((msg) => {
       if (msg['type'] === 'deliver') loadChats();
     });
-    return off;
+    return () => { off(); };
   }, []);
 
   async function loadChats() {

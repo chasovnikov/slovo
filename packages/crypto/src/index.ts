@@ -1,20 +1,22 @@
 /**
- * @slovo/crypto — Signal Protocol wrappers
+ * @slovo/crypto — Signal Protocol key generation and safety numbers.
  *
- * This package wraps @signalapp/libsignal-client to provide a clean
- * typed API for key generation, session management, and message
- * encryption/decryption.
+ * This package runs in Node.js (server, tests) using @signalapp/libsignal-client.
+ * The mobile app has its own tweetnacl-based implementation in services/signal.ts.
  *
- * All crypto MUST go through these wrappers — never import libsignal directly
- * from app code. This ensures we have one place to audit and test.
+ * All key material returned here is plain Uint8Array — no libsignal objects leak out.
  */
-
-// Re-export types needed by consumers
+import {
+  IdentityKeyPair,
+  PrivateKey,
+  PublicKey,
+  Fingerprint,
+} from '@signalapp/libsignal-client';
 export type { SignalPreKeyBundle } from '@slovo/protocol';
 
 // ─── Key types ────────────────────────────────────────────────────────────────
 
-export interface IdentityKeyPair {
+export interface IdentityKeyPairBytes {
   publicKey: Uint8Array;
   privateKey: Uint8Array;
 }
@@ -33,7 +35,7 @@ export interface OneTimePreKey {
 }
 
 export interface GeneratedKeys {
-  identityKeyPair: IdentityKeyPair;
+  identityKeyPair: IdentityKeyPairBytes;
   registrationId: number;
   signedPreKey: SignedPreKey;
   oneTimePreKeys: OneTimePreKey[];
@@ -43,91 +45,105 @@ export interface GeneratedKeys {
 
 export interface EncryptedMedia {
   ciphertext: Uint8Array;
-  key: Uint8Array; // 32 bytes, AES-256 key
-  iv: Uint8Array; // 12 bytes, GCM nonce
+  key: Uint8Array;
+  iv: Uint8Array;
 }
 
 // ─── Key generation ───────────────────────────────────────────────────────────
 
 /**
- * Generate a full set of Signal keys for a new device registration.
- * Call once per device — store securely (Keychain/Keystore).
- * Upload public keys to server. Keep private keys LOCAL ONLY.
+ * Generate a full Signal key set for a new device registration.
+ * Call once per device. Store private keys securely; upload only public parts.
  */
-export async function generateRegistrationKeys(
-  oneTimePreKeyCount = 100,
-): Promise<GeneratedKeys> {
-  // TODO (Step 4): implement using @signalapp/libsignal-client
-  // Placeholder shape — do not use in production
-  throw new Error('generateRegistrationKeys: not implemented yet (Step 4)');
-}
+export function generateRegistrationKeys(oneTimePreKeyCount = 100): GeneratedKeys {
+  const identityKP = IdentityKeyPair.generate();
 
-// ─── Media encryption ─────────────────────────────────────────────────────────
+  const registrationId = (Math.floor(Math.random() * 16380) + 1);
 
-/**
- * Encrypt a media file client-side before uploading to S3.
- * The returned key+iv are sent to the recipient via a Signal message.
- */
-export async function encryptMedia(plaintext: Uint8Array): Promise<EncryptedMedia> {
-  const key = crypto.getRandomValues(new Uint8Array(32));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
+  // Signed prekey: fresh X25519 key signed with identity key
+  const spkPriv = PrivateKey.generate();
+  const spkPub = spkPriv.getPublicKey();
+  const spkSig = identityKP.privateKey.sign(spkPub.serialize());
 
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    'raw',
-    key,
-    { name: 'AES-GCM' },
-    false,
-    ['encrypt'],
-  );
+  const signedPreKey: SignedPreKey = {
+    keyId: 1,
+    publicKey: new Uint8Array(spkPub.serialize()),
+    privateKey: new Uint8Array(spkPriv.serialize()),
+    signature: new Uint8Array(spkSig),
+  };
 
-  const ciphertextBuffer = await globalThis.crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    cryptoKey,
-    plaintext,
-  );
+  const oneTimePreKeys: OneTimePreKey[] = [];
+  for (let i = 1; i <= oneTimePreKeyCount; i++) {
+    const priv = PrivateKey.generate();
+    const pub = priv.getPublicKey();
+    oneTimePreKeys.push({
+      keyId: i,
+      publicKey: new Uint8Array(pub.serialize()),
+      privateKey: new Uint8Array(priv.serialize()),
+    });
+  }
 
   return {
-    ciphertext: new Uint8Array(ciphertextBuffer),
-    key,
-    iv,
+    identityKeyPair: {
+      publicKey: new Uint8Array(identityKP.publicKey.serialize()),
+      privateKey: new Uint8Array(identityKP.privateKey.serialize()),
+    },
+    registrationId,
+    signedPreKey,
+    oneTimePreKeys,
   };
 }
 
-/**
- * Decrypt a media blob downloaded from S3.
- * key and iv come from the decrypted Signal message.
- */
+// ─── Media encryption (AES-256-GCM via WebCrypto) ────────────────────────────
+
+export async function encryptMedia(plaintext: Uint8Array): Promise<EncryptedMedia> {
+  const key = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw', key, { name: 'AES-GCM' }, false, ['encrypt'],
+  );
+  const buf = await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, plaintext);
+
+  return { ciphertext: new Uint8Array(buf), key, iv };
+}
+
 export async function decryptMedia(
   ciphertext: Uint8Array,
   key: Uint8Array,
   iv: Uint8Array,
 ): Promise<Uint8Array> {
   const cryptoKey = await globalThis.crypto.subtle.importKey(
-    'raw',
-    key,
-    { name: 'AES-GCM' },
-    false,
-    ['decrypt'],
+    'raw', key, { name: 'AES-GCM' }, false, ['decrypt'],
   );
-
-  const plaintext = await globalThis.crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv },
-    cryptoKey,
-    ciphertext,
-  );
-
-  return new Uint8Array(plaintext);
+  const buf = await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, ciphertext);
+  return new Uint8Array(buf);
 }
 
 // ─── Safety numbers ───────────────────────────────────────────────────────────
 
 /**
- * Generate a human-readable safety number string for identity verification.
- * Returns 60 digits split into groups of 5, like Signal.
+ * Compute a Signal-compatible 60-digit safety number string.
+ * Both parties must provide their own identity public key bytes and a stable user ID.
  */
-export function formatSafetyNumbers(localIdentity: Uint8Array, remoteIdentity: Uint8Array): string {
-  // TODO (Step 4): implement using libsignal FingerprintGenerator
-  throw new Error('formatSafetyNumbers: not implemented yet (Step 4)');
+export function formatSafetyNumbers(
+  localIdentityBytes: Uint8Array,
+  remoteIdentityBytes: Uint8Array,
+  localUserId: string,
+  remoteUserId: string,
+): string {
+  const localKey = PublicKey.deserialize(Buffer.from(localIdentityBytes));
+  const remoteKey = PublicKey.deserialize(Buffer.from(remoteIdentityBytes));
+
+  const fp = Fingerprint.new(
+    5200,
+    2,
+    Buffer.from(localUserId),
+    localKey,
+    Buffer.from(remoteUserId),
+    remoteKey,
+  );
+  return fp.displayableFingerprint().toString();
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
